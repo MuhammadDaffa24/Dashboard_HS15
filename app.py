@@ -687,25 +687,6 @@ def load_dw_data():
 RASIO_KANDIDAT = [0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]
 
 
-def _pilih_rasio_dan_prediksi(all_vals, order):
-    # Prediksi rolling 1 langkah di bulan t hanya memakai data sebelum t (tidak bergantung rasio),
-    # jadi dihitung sekali lalu dipakai ulang untuk semua kandidat rasio.
-    all_vals = np.asarray(all_vals, dtype=float)
-    n = len(all_vals)
-    mulai = int(np.floor(min(RASIO_KANDIDAT) * n))
-    pred = {}
-    for t in range(mulai, n):
-        pred[t] = float(np.asarray(ARIMA(all_vals[:t], order=order).fit().forecast(steps=1))[0])
-    terbaik = None
-    for r in RASIO_KANDIDAT:
-        sp = int(np.floor(r * n))
-        a = all_vals[sp:]
-        p = np.array([pred[t] for t in range(sp, n)])
-        mape = np.mean(np.abs(a - p) / np.where(a == 0, 1, a)) * 100
-        if terbaik is None or mape < terbaik[0]:
-            terbaik = (mape, r, sp, p)
-    return terbaik[1], terbaik[2], terbaik[3]
-
 def fit_arima_aman(series_vals, order=(1, 1, 1)):
     vals = np.asarray(series_vals, dtype=float)
     vals = vals[np.isfinite(vals)]
@@ -729,19 +710,39 @@ def fit_arima_aman(series_vals, order=(1, 1, 1)):
     except Exception:
         return None
 
+
+def _pilih_rasio_dan_prediksi(all_vals, order):
+    # Prediksi rolling 1 langkah di bulan t hanya memakai data sebelum t (tidak bergantung rasio),
+    # jadi dihitung sekali lalu dipakai ulang untuk semua kandidat rasio.
+    all_vals = np.asarray(all_vals, dtype=float)
+    n = len(all_vals)
+    mulai = int(np.floor(min(RASIO_KANDIDAT) * n))
+    pred = {}
+    for t in range(mulai, n):
+        fit_step = fit_arima_aman(all_vals[:t], order=order)
+        if fit_step is not None:
+            pred[t] = float(np.asarray(fit_step.forecast(steps=1))[0])
+        else:
+            pred[t] = float(all_vals[t - 1]) if t > 0 else 0.0
+    terbaik = None
+    for r in RASIO_KANDIDAT:
+        sp = int(np.floor(r * n))
+        a = all_vals[sp:]
+        p = np.array([pred[t] for t in range(sp, n)])
+        mape = np.mean(np.abs(a - p) / np.where(a == 0, 1, a)) * 100
+        if terbaik is None or mape < terbaik[0]:
+            terbaik = (mape, r, sp, p)
+    return terbaik[1], terbaik[2], terbaik[3]
+
+
 @st.cache_data(ttl=3600)
 def cetak_ringkasan_4_evaluasi_arima(df_source):
-
-    eval_fit = fit_arima_aman(train_vals, order=order)
-    if eval_fit is None:
-        return "Data kurang atau model ARIMA tidak dapat dihitung untuk evaluasi ini."
-
     bulan_map_arima = {
         'Januari': 1, 'Februari': 2, 'Maret': 3, 'April': 4,
         'Mei': 5, 'Juni': 6, 'Juli': 7, 'Agustus': 8,
         'September': 9, 'Oktober': 10, 'November': 11, 'Desember': 12
     }
-  
+
     konfigurasi_4_model = [
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,1)", (3, 1, 1)),
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,0)", (3, 1, 0)),
@@ -765,7 +766,11 @@ def cetak_ringkasan_4_evaluasi_arima(df_source):
         train_vals = all_vals[:split_idx]
         test_vals = all_vals[split_idx:]
 
-        eval_fit = ARIMA(train_vals, order=order).fit()
+        eval_fit = fit_arima_aman(train_vals, order=order)
+        if eval_fit is None:
+            baris_output.append(f"\n=== EVALUASI {model_name} | {metric_label} | Data kurang atau model gagal dihitung ===")
+            continue
+
         aic_eval = eval_fit.aic
 
         mae_val = np.mean(np.abs(test_vals - test_pred))
@@ -1132,10 +1137,10 @@ def tampilkan_panel_admin():
         st.markdown("""
         <div class="admin-note">
             <b>Aturan file.</b> Unggah file Excel periode baru saja (tidak perlu mengulang data lama).<br>
-            • <b>Unduhan BPS (wide):</b> nama file harus diawali <b>exim_</b> (contoh <code>exim_2026_usd.xlsx</code>) dan
+- <b>Unduhan BPS (wide):</b> nama file harus diawali <b>exim_</b> (contoh <code>exim_2026_usd.xlsx</code>) dan
             harus berpasangan, 1 file nilai USD + 1 file berat KG.<br>
-            • <b>File vertikal:</b> kolom wajib <code>Kode_HS, Tahun, Negara, Pelabuhan, Bulan, Nilai_USD, Berat_KG</code>.<br>
-            • Sistem hanya menambahkan periode (Tahun + Bulan) yang <b>belum ada</b>. Periode yang sudah ada tidak diubah.
+- <b>File vertikal:</b> kolom wajib <code>Kode_HS, Tahun, Negara, Pelabuhan, Bulan, Nilai_USD, Berat_KG</code>.<br>
+- Sistem hanya menambahkan periode (Tahun + Bulan) yang <b>belum ada</b>. Periode yang sudah ada tidak diubah.
         </div>
         """, unsafe_allow_html=True)
 
@@ -1259,7 +1264,7 @@ def html_target(periode_txt, target_txt, capaian):
     #   baris 1 = nilai target, baris 2 = persentase tercapai + periode acuannya.
     # Capaian boleh di bawah 100% bahkan minus (misal YoY negatif), tidak dipaksa tercapai.
     if target_txt is None:
-        return "Target belum diatur<br>&nbsp;"   # &nbsp; menjaga tinggi kartu tetap sama
+        return "Target belum diatur<br> "   #   menjaga tinggi kartu tetap sama
     cap = f"Tercapai {capaian:.1f}%" if capaian is not None else "Tercapai N/A"
     return f"Target: {target_txt}<br><span class='kpi-subtext-highlight'>{cap} · {periode_txt}</span>"
 
@@ -1952,7 +1957,9 @@ else:
         train_series = ts_df['Target_Val'].iloc[:split_idx]
         test_series = ts_df['Target_Val'].iloc[split_idx:]
 
-        eval_fit = ARIMA(train_series, order=order).fit()
+        eval_fit = fit_arima_aman(train_series, order=order)
+        if eval_fit is None:
+            raise ValueError("Model ARIMA gagal di-fit pada data latih.")
         aic_eval = eval_fit.aic
 
         df_backtest = pd.DataFrame({
@@ -1969,7 +1976,9 @@ else:
         rmse_val = np.sqrt(np.mean((test_series.values - test_pred) ** 2))
         mape_val = np.mean(df_backtest['APE_Pct'])
 
-        full_fit = ARIMA(ts_df['Target_Val'], order=order).fit()
+        full_fit = fit_arima_aman(ts_df['Target_Val'], order=order)
+        if full_fit is None:
+            raise ValueError("Model ARIMA gagal di-fit pada seluruh data.")
         fc_res = full_fit.get_forecast(steps=steps_ahead)
         fc_mean = np.asarray(fc_res.predicted_mean)
         fc_ci = np.asarray(fc_res.conf_int())
