@@ -1,206 +1,226 @@
-from clean_data import buat_star_schema, ekstrak_dan_bersihkan
-import os
 import pandas as pd
-from sqlalchemy import create_engine, text
-from sqlalchemy.types import Integer, String, Numeric
+from pathlib import Path
 
-DEFAULT_DB_URL = os.getenv("DEFAULT_DB_URL", "postgresql://postgres:muhdaffa24@localhost:5432/postgres")
-TARGET_DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:muhdaffa24@localhost:5432/db_ekspor_hs15")
+# ============================================================
+# 1. EXTRACT: KONFIGURASI FOLDER & KOLOM STANDAR
+# ============================================================
+FOLDER_DATA = Path(".")
 
 URUTAN_BULAN = [
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
     "Juli", "Agustus", "September", "Oktober", "November", "Desember"
 ]
 
-
-# ============================================================
-# 1. PEMBUATAN BASIS DATA POSTGRESQL
-# ============================================================
-def if "neon.tech" not in TARGET_DB_URL:`r`n     buat_database_jika_belum_ada():
-    """Memeriksa dan membuat database db_ekspor_hs15 jika belum ada di PostgreSQL"""
-    engine_default = create_engine(DEFAULT_DB_URL, isolation_level="AUTOCOMMIT")
-    with engine_default.connect() as conn:
-        result = conn.execute(text("SELECT 1 FROM pg_database WHERE datname='db_ekspor_hs15'"))
-        if not result.scalar():
-            conn.execute(text("CREATE DATABASE db_ekspor_hs15"))
-            print("Database 'db_ekspor_hs15' berhasil dibuat di PostgreSQL!")
-        else:
-            print("Database 'db_ekspor_hs15' sudah terdeteksi.")
-
-
-def cek_tabel_sudah_ada(engine):
-    """Memeriksa apakah tabel-tabel Star Schema sudah ada di Data Warehouse"""
-    with engine.connect() as conn:
-        result = conn.execute(text("""
-            SELECT COUNT(*) 
-            FROM information_schema.tables 
-            WHERE table_schema = 'public' 
-              AND table_name IN ('dim_waktu', 'dim_negara', 'dim_pelabuhan', 'fact_ekspor')
-        """))
-        return result.scalar() == 4
+KOLOM_STANDAR = ["Kode_HS", "Tahun", "Negara", "Pelabuhan", "Bulan", "Nilai_USD", "Berat_KG"]
+KOLOM_KUNCI   = ["Kode_HS", "Tahun", "Negara", "Pelabuhan", "Bulan"]
 
 
 # ============================================================
-# 2. INITIAL LOAD (PEMUATAN AWAL FULL STAR SCHEMA)
+# 2. TRANSFORM (BAGIAN 1): UNPIVOTING FILE MENTAH BPS (WIDE)
 # ============================================================
-def initial_load(engine_target):
-    print("=== [INITIAL LOAD] MEMUAT DATA AWAL KE DATA WAREHOUSE ===")
-    dim_waktu, dim_negara, dim_pelabuhan, fact_ekspor, _ = buat_star_schema()
+def ubah_ke_vertikal(file_path, nama_nilai):
+    raw = pd.read_excel(file_path, header=None, engine="openpyxl")
 
-    dim_waktu['Bulan'] = dim_waktu['Bulan'].astype(str).str.slice(0, 20)
-    dim_negara['Nama_Negara'] = dim_negara['Nama_Negara'].astype(str).str.slice(0, 100)
-    dim_pelabuhan['Nama_Pelabuhan'] = dim_pelabuhan['Nama_Pelabuhan'].astype(str).str.slice(0, 100)
+    negara = raw.iloc[1, 3:].ffill()
+    pelabuhan = raw.iloc[2, 3:].ffill()
+    bulan = raw.iloc[3, 3:]
+    data_nilai = raw.iloc[5:, 3:].copy()
+    tahun = raw.iloc[5:, 1].copy()
+    kode_hs = raw.iloc[5:, 0].ffill()
 
-    with engine_target.begin() as conn:
-        dim_waktu.to_sql(
-            'dim_waktu', conn, if_exists='replace', index=False,
-            dtype={'Waktu_ID': Integer(), 'Tahun': Integer(), 'Bulan': String(20)}
-        )
-        dim_negara.to_sql(
-            'dim_negara', conn, if_exists='replace', index=False,
-            dtype={'Negara_ID': Integer(), 'Nama_Negara': String(100)}
-        )
-        dim_pelabuhan.to_sql(
-            'dim_pelabuhan', conn, if_exists='replace', index=False,
-            dtype={'Pelabuhan_ID': Integer(), 'Nama_Pelabuhan': String(100)}
-        )
-        fact_ekspor.to_sql(
-            'fact_ekspor', conn, if_exists='replace', index=False,
-            dtype={
-                'Fakta_ID': Integer(),
-                'Waktu_ID': Integer(),
-                'Negara_ID': Integer(),
-                'Pelabuhan_ID': Integer(),
-                'Nilai_Ekspor_USD': Numeric(precision=18, scale=2),
-                'Berat_Ekspor_KG': Numeric(precision=18, scale=2)
-            }
-        )
+    data_nilai.insert(0, "Tahun", tahun.values)
+    data_nilai.insert(0, "Kode_HS", kode_hs.values)
 
-    print(f"Initial Load selesai! Total Fakta dimuat: {len(fact_ekspor):,} baris.")
-
-
-# ============================================================
-# 3. INCREMENTAL LOAD (PEMBARUAN DATA PERIODE BARU)
-# ============================================================
-def incremental_load(engine_target):
-    print("=== [INCREMENTAL LOAD] MEMERIKSA PERIODE DATA BARU ===")
-
-    # 1. Ambil hasil Extract & Transform dari clean_data.py
-    df_sumber = ekstrak_dan_bersihkan()
-    df_sumber = df_sumber.dropna(subset=["Tahun", "Bulan"]).copy()
-    df_sumber["Bulan"] = df_sumber["Bulan"].astype(str).str.strip()
-    df_sumber = df_sumber[df_sumber["Bulan"].isin(URUTAN_BULAN)].copy()
-
-    # 2. Ambil periode, master dimensi, & jumlah baris lama di PostgreSQL
-    with engine_target.connect() as conn:
-        existing_waktu = pd.read_sql('SELECT "Waktu_ID", "Tahun", "Bulan" FROM dim_waktu', conn)
-        existing_negara = pd.read_sql('SELECT "Negara_ID", "Nama_Negara" FROM dim_negara', conn)
-        existing_pelabuhan = pd.read_sql('SELECT "Pelabuhan_ID", "Nama_Pelabuhan" FROM dim_pelabuhan', conn)
-        max_fakta_id = conn.execute(text('SELECT COALESCE(MAX("Fakta_ID"), 0) FROM fact_ekspor')).scalar()
-        jumlah_data_lama = conn.execute(text('SELECT COUNT(*) FROM fact_ekspor')).scalar()
-
-    # 3. Identifikasi periode (Tahun, Bulan) yang belum ada di Data Warehouse
-    periode_tersimpan = set(zip(existing_waktu["Tahun"].astype(int), existing_waktu["Bulan"].astype(str).str.strip()))
-    df_baru = df_sumber[
-        ~df_sumber.apply(lambda r: (int(r["Tahun"]), str(r["Bulan"]).strip()) in periode_tersimpan, axis=1)
-    ].copy()
-
-    if df_baru.empty:
-        print("=" * 55)
-        print("RINGKASAN INCREMENTAL LOAD:")
-        print(f"• Jumlah data lama di Data Warehouse : {jumlah_data_lama:,} baris")
-        print(f"• Jumlah data baru ditambahkan       : 0 baris (Tidak ada periode baru)")
-        print(f"• Total data di Data Warehouse       : {jumlah_data_lama:,} baris")
-        print("=" * 55)
-        return
-
-    periode_baru_list = sorted(
-        df_baru[["Tahun", "Bulan"]].drop_duplicates().itertuples(index=False, name=None),
-        key=lambda x: (int(x[0]), URUTAN_BULAN.index(str(x[1])))
+    df_long = data_nilai.melt(
+        id_vars=["Kode_HS", "Tahun"],
+        var_name="Kolom_Asal",
+        value_name=nama_nilai
     )
-    print(f"Ditemukan {len(periode_baru_list)} periode baru: {periode_baru_list}")
 
-    with engine_target.begin() as conn:
-        # 4. Append anggota baru ke Dim_Waktu
-        waktu_baru = df_baru[["Tahun", "Bulan"]].drop_duplicates().copy()
-        waktu_baru["Bulan_Idx"] = waktu_baru["Bulan"].apply(lambda b: URUTAN_BULAN.index(str(b)))
-        waktu_baru = waktu_baru.sort_values(["Tahun", "Bulan_Idx"]).drop(columns=["Bulan_Idx"]).reset_index(drop=True)
-        waktu_baru["Bulan"] = waktu_baru["Bulan"].astype(str).str.slice(0, 20)
-        next_waktu_id = int(existing_waktu["Waktu_ID"].max()) + 1 if not existing_waktu.empty else 1
-        waktu_baru.insert(0, "Waktu_ID", range(next_waktu_id, next_waktu_id + len(waktu_baru)))
-        waktu_baru.to_sql("dim_waktu", conn, if_exists="append", index=False)
+    header_info = pd.DataFrame({
+        "Kolom_Asal": list(range(3, raw.shape[1])),
+        "Negara": negara.values,
+        "Pelabuhan": pelabuhan.values,
+        "Bulan": bulan.values
+    })
 
-        # 5. Append anggota baru ke Dim_Negara (jika ada negara tujuan baru)
-        negara_tersimpan = set(existing_negara["Nama_Negara"].astype(str))
-        negara_baru_list = sorted([str(n)[:100] for n in df_baru["Negara"].unique() if str(n)[:100] not in negara_tersimpan])
-        if negara_baru_list:
-            next_neg_id = int(existing_negara["Negara_ID"].max()) + 1 if not existing_negara.empty else 1
-            df_neg_baru = pd.DataFrame({
-                "Negara_ID": range(next_neg_id, next_neg_id + len(negara_baru_list)),
-                "Nama_Negara": negara_baru_list
-            })
-            df_neg_baru.to_sql("dim_negara", conn, if_exists="append", index=False)
+    df_long = df_long.merge(header_info, on="Kolom_Asal", how="left").drop(columns="Kolom_Asal")
 
-        # 6. Append anggota baru ke Dim_Pelabuhan (jika ada pelabuhan muat baru)
-        pel_tersimpan = set(existing_pelabuhan["Nama_Pelabuhan"].astype(str))
-        pel_baru_list = sorted([str(p)[:100] for p in df_baru["Pelabuhan"].unique() if str(p)[:100] not in pel_tersimpan])
-        if pel_baru_list:
-            next_pel_id = int(existing_pelabuhan["Pelabuhan_ID"].max()) + 1 if not existing_pelabuhan.empty else 1
-            df_pel_baru = pd.DataFrame({
-                "Pelabuhan_ID": range(next_pel_id, next_pel_id + len(pel_baru_list)),
-                "Nama_Pelabuhan": pel_baru_list
-            })
-            df_pel_baru.to_sql("dim_pelabuhan", conn, if_exists="append", index=False)
+    df_long = df_long[df_long["Kode_HS"] != "Totals"]
+    df_long["Tahun"] = pd.to_numeric(df_long["Tahun"], errors="coerce")
+    df_long[nama_nilai] = pd.to_numeric(df_long[nama_nilai], errors="coerce")
+    df_long = df_long.dropna(subset=[nama_nilai, "Tahun", "Bulan", "Negara", "Pelabuhan"])
 
-        # 7. Ambil ulang seluruh dimensi untuk pemetaan Foreign Key
-        dim_w_all = pd.read_sql('SELECT "Waktu_ID", "Tahun", "Bulan" FROM dim_waktu', conn)
-        dim_n_all = pd.read_sql('SELECT "Negara_ID", "Nama_Negara" FROM dim_negara', conn)
-        dim_p_all = pd.read_sql('SELECT "Pelabuhan_ID", "Nama_Pelabuhan" FROM dim_pelabuhan', conn)
+    for kolom in ["Kode_HS", "Negara", "Pelabuhan", "Bulan"]:
+        df_long[kolom] = df_long[kolom].astype(str).str.strip()
 
-        df_baru["Bulan"] = df_baru["Bulan"].astype(str).str.slice(0, 20)
-        df_baru["Negara"] = df_baru["Negara"].astype(str).str.slice(0, 100)
-        df_baru["Pelabuhan"] = df_baru["Pelabuhan"].astype(str).str.slice(0, 100)
+    df_long["Bulan"] = df_long["Bulan"].str.replace(r"^\[\d+\]\s*", "", regex=True).str.strip().str.title()
+    df_long = df_long[df_long["Bulan"].isin(URUTAN_BULAN)]
 
-        # 8. Pemetaan Foreign Key & Append ke Fact_Ekspor
-        fact_baru = (
-            df_baru.merge(dim_w_all, on=["Tahun", "Bulan"])
-                   .merge(dim_n_all, left_on="Negara", right_on="Nama_Negara")
-                   .merge(dim_p_all, left_on="Pelabuhan", right_on="Nama_Pelabuhan")
+    df_long["Tahun"] = df_long["Tahun"].astype(int)
+    return df_long[["Kode_HS", "Tahun", "Negara", "Pelabuhan", "Bulan", nama_nilai]]
+
+
+# ============================================================
+# 3. DETEKSI OTOMATIS FILE MENTAH BPS (exim_*.xlsx)
+# ============================================================
+def baca_semua_file_exim(folder=FOLDER_DATA):
+    file_exim = sorted(
+        [f for f in folder.glob("exim_*.xlsx") if not f.name.startswith("~$")],
+        key=lambda f: f.stat().st_mtime
+    )
+
+    if not file_exim:
+        return pd.DataFrame(columns=KOLOM_STANDAR)
+
+    hasil_ekstrak = []
+    for f in file_exim:
+        df_tmp = ubah_ke_vertikal(f, "Nilai_Sementara")
+        periode = tuple(sorted(df_tmp["Tahun"].unique()))
+        total_nilai = df_tmp["Nilai_Sementara"].sum()
+        hasil_ekstrak.append((f, periode, total_nilai, df_tmp))
+
+    grup_periode = {}
+    for item in hasil_ekstrak:
+        grup_periode.setdefault(item[1], []).append(item)
+
+    list_usd = []
+    list_kg = []
+
+    for periode, grup in grup_periode.items():
+        if len(grup) % 2 != 0:
+            raise ValueError(
+                f"Jumlah file exim_*.xlsx untuk periode {periode} ganjil ({len(grup)} file). "
+                "Pastikan setiap unduhan BPS memiliki pasangan lengkap (file USD dan file KG)."
+            )
+
+        # Urutkan dari total terbesar (Nilai_USD) ke terkecil (Berat_KG)
+        grup_sorted = sorted(grup, key=lambda x: x[2], reverse=True)
+        tengah = len(grup_sorted) // 2
+
+        for f, _, _, df_u in grup_sorted[:tengah]:
+            list_usd.append(df_u.rename(columns={"Nilai_Sementara": "Nilai_USD"}))
+            print(f"[AUTO EXIM - USD] '{f.name}' berhasil dibaca ({len(df_u)} baris).")
+
+        for f, _, _, df_k in grup_sorted[tengah:]:
+            list_kg.append(df_k.rename(columns={"Nilai_Sementara": "Berat_KG"}))
+            print(f"[AUTO EXIM - KG ] '{f.name}' berhasil dibaca ({len(df_k)} baris).")
+
+    df_usd_all = pd.concat(list_usd, ignore_index=True).drop_duplicates(subset=KOLOM_KUNCI, keep="last")
+    df_kg_all  = pd.concat(list_kg, ignore_index=True).drop_duplicates(subset=KOLOM_KUNCI, keep="last")
+
+    df_usd_all = df_usd_all.groupby(KOLOM_KUNCI, as_index=False).agg({"Nilai_USD": "sum"})
+    df_kg_all  = df_kg_all.groupby(KOLOM_KUNCI, as_index=False).agg({"Berat_KG": "sum"})
+
+    return pd.merge(df_usd_all, df_kg_all, on=KOLOM_KUNCI, how="outer")
+
+
+# ============================================================
+# 4. DETEKSI OTOMATIS FILE SUDAH VERTIKAL (*.xlsx)
+# ============================================================
+def baca_semua_file_vertikal(folder=FOLDER_DATA):
+    hasil = []
+    for f in sorted(folder.glob("*.xlsx"), key=lambda x: x.stat().st_mtime):
+        if f.name.startswith("~$") or f.name.startswith("exim_") or f.name == "Data_Ekspor_HS15.xlsx":
+            continue
+
+        df = pd.read_excel(f, engine="openpyxl")
+        df.columns = [str(c).strip() for c in df.columns]
+
+        if set(KOLOM_STANDAR).issubset(df.columns):
+            df = df[KOLOM_STANDAR].copy()
+            df = df[df["Kode_HS"] != "Totals"]
+            df["Tahun"] = pd.to_numeric(df["Tahun"], errors="coerce")
+            df["Nilai_USD"] = pd.to_numeric(df["Nilai_USD"], errors="coerce")
+            df["Berat_KG"] = pd.to_numeric(df["Berat_KG"], errors="coerce")
+            df = df.dropna(subset=["Tahun", "Bulan", "Negara", "Pelabuhan", "Nilai_USD", "Berat_KG"])
+            df["Tahun"] = df["Tahun"].astype(int)
+
+            for kolom in ["Kode_HS", "Negara", "Pelabuhan", "Bulan"]:
+                df[kolom] = df[kolom].astype(str).str.strip()
+
+            # Normalisasi penulisan bulan (misal ' juli ', 'JULI' -> 'Juli') & saring bulan valid
+            df["Bulan"] = df["Bulan"].str.replace(r"^\[\d+\]\s*", "", regex=True).str.strip().str.title()
+            df = df[df["Bulan"].isin(URUTAN_BULAN)]
+
+            hasil.append(df)
+            print(f"[AUTO VERTIKAL] '{f.name}' berhasil dibaca ({len(df)} baris).")
+
+    if not hasil:
+        return pd.DataFrame(columns=KOLOM_STANDAR)
+
+    return pd.concat(hasil, ignore_index=True)
+
+
+# ============================================================
+# 5. GABUNGKAN SELURUH SUMBER DATA & TAMPILKAN RINGKASAN JUMLAH
+# ============================================================
+def ekstrak_dan_bersihkan():
+    df_exim = baca_semua_file_exim(FOLDER_DATA)
+    df_vert = baca_semua_file_vertikal(FOLDER_DATA)
+
+    sumber_valid = [df for df in [df_exim, df_vert] if not df.empty]
+    if not sumber_valid:
+        raise FileNotFoundError(
+            "Tidak ditemukan file data (baik 'exim_*.xlsx' maupun file vertikal berkolom standar) di folder."
         )
-        fact_baru = fact_baru[["Waktu_ID", "Negara_ID", "Pelabuhan_ID", "Nilai_USD", "Berat_KG"]].copy()
-        fact_baru.rename(columns={"Nilai_USD": "Nilai_Ekspor_USD", "Berat_KG": "Berat_Ekspor_KG"}, inplace=True)
-        fact_baru.insert(0, "Fakta_ID", range(int(max_fakta_id) + 1, int(max_fakta_id) + 1 + len(fact_baru)))
 
-        fact_baru.to_sql("fact_ekspor", conn, if_exists="append", index=False)
+    df_gabung = pd.concat(sumber_valid, ignore_index=True)
+    jumlah_sebelum_dedup = len(df_gabung)
 
-        # 9. Validasi & tampilkan perbandingan jumlah data lama, baru, dan total akhir
-        jumlah_data_baru = len(fact_baru)
-        total_fakta_sekarang = conn.execute(text('SELECT COUNT(*) FROM fact_ekspor')).scalar()
+    df_final = df_gabung.drop_duplicates(subset=KOLOM_KUNCI, keep="last")
+    jumlah_duplikat = jumlah_sebelum_dedup - len(df_final)
 
-        print("=" * 55)
-        print("RINGKASAN INCREMENTAL LOAD:")
-        print(f"• Jumlah data lama di Data Warehouse : {jumlah_data_lama:,} baris")
-        print(f"• Jumlah data baru ditambahkan       : {jumlah_data_baru:,} baris")
-        print(f"• Total data di Data Warehouse       : {total_fakta_sekarang:,} baris")
-        print("=" * 55)
+    df_final = df_final.groupby(KOLOM_KUNCI, as_index=False).agg({
+        "Nilai_USD": "sum",
+        "Berat_KG": "sum"
+    })
+
+    df_final = df_final[df_final["Bulan"].isin(URUTAN_BULAN)].copy()
+    df_final["Bulan"] = pd.Categorical(df_final["Bulan"], categories=URUTAN_BULAN, ordered=True)
+    df_final = df_final.sort_values(by=["Kode_HS", "Tahun", "Negara", "Pelabuhan", "Bulan"]).reset_index(drop=True)
+
+    print("-" * 55)
+    print(f"Jumlah baris dari sumber EXIM (BPS)   : {len(df_exim):,} baris")
+    print(f"Jumlah baris dari sumber Vertikal     : {len(df_vert):,} baris")
+    if jumlah_duplikat > 0:
+        print(f"Baris tumpang tindih (deduplikasi)    : {jumlah_duplikat:,} baris")
+    print(f"Total data gabungan bersih            : {len(df_final):,} baris")
+    print("-" * 55)
+    return df_final
 
 
 # ============================================================
-# 4. EKSEKUSI OTOMATIS (INITIAL ATAU INCREMENTAL)
+# 6. PEMBENTUKAN STAR SCHEMA
 # ============================================================
-def load_ke_database():
-    if "neon.tech" not in TARGET_DB_URL:`r`n
-        buat_database_jika_belum_ada()
-    engine_target = create_engine(TARGET_DB_URL)
+def buat_star_schema():
+    print("=== [EXTRACT & TRANSFORM] MEMPROSES DATA EKSPOR ===")
+    df_final = ekstrak_dan_bersihkan()
 
-    if not cek_tabel_sudah_ada(engine_target):
-        initial_load(engine_target)
-    else:
-        incremental_load(engine_target)
+    dim_waktu = df_final[['Tahun', 'Bulan']].drop_duplicates().reset_index(drop=True)
+    dim_waktu.insert(0, 'Waktu_ID', dim_waktu.index + 1)
+
+    dim_negara = df_final[['Negara']].drop_duplicates().reset_index(drop=True)
+    dim_negara.insert(0, 'Negara_ID', dim_negara.index + 1)
+    dim_negara.rename(columns={'Negara': 'Nama_Negara'}, inplace=True)
+
+    dim_pelabuhan = df_final[['Pelabuhan']].drop_duplicates().reset_index(drop=True)
+    dim_pelabuhan.insert(0, 'Pelabuhan_ID', dim_pelabuhan.index + 1)
+    dim_pelabuhan.rename(columns={'Pelabuhan': 'Nama_Pelabuhan'}, inplace=True)
+
+    fact_ekspor = df_final.merge(dim_waktu, on=['Tahun', 'Bulan']) \
+                          .merge(dim_negara, left_on='Negara', right_on='Nama_Negara') \
+                          .merge(dim_pelabuhan, left_on='Pelabuhan', right_on='Nama_Pelabuhan')
+
+    fact_ekspor = fact_ekspor[['Waktu_ID', 'Negara_ID', 'Pelabuhan_ID', 'Nilai_USD', 'Berat_KG']].copy()
+    fact_ekspor.rename(columns={'Nilai_USD': 'Nilai_Ekspor_USD', 'Berat_KG': 'Berat_Ekspor_KG'}, inplace=True)
+    fact_ekspor.insert(0, 'Fakta_ID', fact_ekspor.index + 1)
+
+    print(f"Star Schema Berhasil Dibangun! Total Fakta: {len(fact_ekspor):,} baris.")
+    return dim_waktu, dim_negara, dim_pelabuhan, fact_ekspor, df_final
 
 
 if __name__ == "__main__":
-    try:
-        load_ke_database()
-    except Exception as e:
-        print(f"Gagal memproses Data Warehouse PostgreSQL: {e}")
+    _, _, _, _, df_final = buat_star_schema()
+    df_final.to_excel("Data_Ekspor_HS15.xlsx", index=False, engine="openpyxl")
+    print("File Data_Ekspor_HS15.xlsx berhasil disimpan!")
