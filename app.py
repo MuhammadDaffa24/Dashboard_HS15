@@ -8,7 +8,6 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from statsmodels.tsa.stattools import adfuller
 from statsmodels.tsa.arima.model import ARIMA
-from numpy.linalg import LinAlgError
 import hashlib
 import hmac
 import time
@@ -659,7 +658,6 @@ def show_login():
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600)
 def load_dw_data():
-    df_loaded = pd.DataFrame()
     try:
         DB_URL = st.secrets.get("DB_URL", "postgresql://postgres:muhdaffa24@localhost:5432/db_ekspor_hs15")
         engine = create_engine(DB_URL)
@@ -677,17 +675,8 @@ def load_dw_data():
         """
         df_loaded = pd.read_sql(query, engine)
     except Exception:
-        df_loaded = pd.DataFrame()
-
-    if df_loaded.empty and os.path.exists('Data_Ekspor_HS15.xlsx'):
-        try:
-            df_loaded = pd.read_excel('Data_Ekspor_HS15.xlsx')
-        except Exception:
-            df_loaded = pd.DataFrame()
-
-    if df_loaded.empty:
-        return pd.DataFrame(columns=['Tahun', 'Bulan', 'Negara', 'Pelabuhan', 'Nilai_USD', 'Berat_KG', 'Berat_Ton'])
-
+        df_loaded = pd.read_excel('Data_Ekspor_HS15.xlsx')
+    
     df_loaded['Berat_Ton'] = df_loaded['Berat_KG'] / 1000.0
     return df_loaded
 
@@ -695,30 +684,6 @@ def load_dw_data():
 # Persentase latih/uji FLEKSIBEL: program mencoba beberapa rasio dan memakai yang
 # memberi error uji (MAPE) terkecil. Uji minimal 10% data (+/- 6 bulan) agar tidak terlalu pendek.
 RASIO_KANDIDAT = [0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]
-
-
-def fit_arima_aman(series_vals, order=(1, 1, 1)):
-    vals = np.asarray(series_vals, dtype=float)
-    vals = vals[np.isfinite(vals)]
-
-    min_len = max(sum(order) + 3, 6)
-    if len(vals) < min_len or np.allclose(vals, vals[0]):
-        return None
-
-    try:
-        return ARIMA(vals, order=order).fit()
-    except LinAlgError:
-        try:
-            return ARIMA(
-                vals,
-                order=order,
-                enforce_stationarity=False,
-                enforce_invertibility=False,
-            ).fit(method_kwargs={"maxiter": 200})
-        except Exception:
-            return None
-    except Exception:
-        return None
 
 
 def _pilih_rasio_dan_prediksi(all_vals, order):
@@ -729,11 +694,7 @@ def _pilih_rasio_dan_prediksi(all_vals, order):
     mulai = int(np.floor(min(RASIO_KANDIDAT) * n))
     pred = {}
     for t in range(mulai, n):
-        fit_step = fit_arima_aman(all_vals[:t], order=order)
-        if fit_step is not None:
-            pred[t] = float(np.asarray(fit_step.forecast(steps=1))[0])
-        else:
-            pred[t] = float(all_vals[t - 1]) if t > 0 else 0.0
+        pred[t] = float(np.asarray(ARIMA(all_vals[:t], order=order).fit().forecast(steps=1))[0])
     terbaik = None
     for r in RASIO_KANDIDAT:
         sp = int(np.floor(r * n))
@@ -747,15 +708,11 @@ def _pilih_rasio_dan_prediksi(all_vals, order):
 
 @st.cache_data(ttl=3600)
 def cetak_ringkasan_4_evaluasi_arima(df_source):
-    if df_source is None or df_source.empty:
-        return ""
-
     bulan_map_arima = {
         'Januari': 1, 'Februari': 2, 'Maret': 3, 'April': 4,
         'Mei': 5, 'Juni': 6, 'Juli': 7, 'Agustus': 8,
         'September': 9, 'Oktober': 10, 'November': 11, 'Desember': 12
     }
-
     konfigurasi_4_model = [
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,1)", (3, 1, 1)),
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,0)", (3, 1, 0)),
@@ -779,11 +736,7 @@ def cetak_ringkasan_4_evaluasi_arima(df_source):
         train_vals = all_vals[:split_idx]
         test_vals = all_vals[split_idx:]
 
-        eval_fit = fit_arima_aman(train_vals, order=order)
-        if eval_fit is None:
-            baris_output.append(f"\n=== EVALUASI {model_name} | {metric_label} | Data kurang atau model gagal dihitung ===")
-            continue
-
+        eval_fit = ARIMA(train_vals, order=order).fit()
         aic_eval = eval_fit.aic
 
         mae_val = np.mean(np.abs(test_vals - test_pred))
@@ -810,12 +763,10 @@ teks_4_evaluasi = cetak_ringkasan_4_evaluasi_arima(df)
 
 try:
     if not st.session_state.get("arima_4_output_printed", False):
-        if teks_4_evaluasi:
-            print(teks_4_evaluasi, flush=True)
+        print(teks_4_evaluasi, flush=True)
         st.session_state["arima_4_output_printed"] = True
 except Exception:
-    if teks_4_evaluasi:
-        print(teks_4_evaluasi, flush=True)
+    print(teks_4_evaluasi, flush=True)
 
 if not st.session_state.get("authenticated", False):
     show_login()
@@ -825,27 +776,18 @@ URUTAN_BULAN_GLOBAL = [
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
     "Juli", "Agustus", "September", "Oktober", "November", "Desember"
 ]
+_df_periode = df[['Tahun', 'Bulan']].drop_duplicates().copy()
+_df_periode['Bulan_Idx'] = _df_periode['Bulan'].apply(
+    lambda b: URUTAN_BULAN_GLOBAL.index(b) if b in URUTAN_BULAN_GLOBAL else -1
+)
+_df_periode = _df_periode.sort_values(['Tahun', 'Bulan_Idx'])
 
-if not df.empty:
-    _df_periode = df[['Tahun', 'Bulan']].drop_duplicates().copy()
-    _df_periode['Bulan_Idx'] = _df_periode['Bulan'].apply(
-        lambda b: URUTAN_BULAN_GLOBAL.index(b) if b in URUTAN_BULAN_GLOBAL else -1
-    )
-    _df_periode = _df_periode.sort_values(['Tahun', 'Bulan_Idx'])
-
-    tahun_awal = int(_df_periode['Tahun'].iloc[0])
-    bulan_awal = str(_df_periode['Bulan'].iloc[0])
-    tahun_akhir = int(_df_periode['Tahun'].iloc[-1])
-    bulan_akhir = str(_df_periode['Bulan'].iloc[-1])
-    jumlah_bulan_tahun_akhir = df[df['Tahun'] == tahun_akhir]['Bulan'].nunique()
-    is_tahun_akhir_parsial = jumlah_bulan_tahun_akhir < 12
-else:
-    tahun_awal = 2022
-    bulan_awal = "Januari"
-    tahun_akhir = 2026
-    bulan_akhir = "Juni"
-    jumlah_bulan_tahun_akhir = 0
-    is_tahun_akhir_parsial = False
+tahun_awal = int(_df_periode['Tahun'].iloc[0])
+bulan_awal = str(_df_periode['Bulan'].iloc[0])
+tahun_akhir = int(_df_periode['Tahun'].iloc[-1])
+bulan_akhir = str(_df_periode['Bulan'].iloc[-1])
+jumlah_bulan_tahun_akhir = df[df['Tahun'] == tahun_akhir]['Bulan'].nunique()
+is_tahun_akhir_parsial = jumlah_bulan_tahun_akhir < 12
 
 # ---------------------------------------------------------
 # 4. HEADER DASHBOARD DINAMIS
@@ -860,16 +802,16 @@ with st.container(key="app_header"):
 # ---------------------------------------------------------
 # 5. MENU KIRI (SIDEBAR): NAVIGASI, FILTER, REFRESH DW & LOGOUT
 # ---------------------------------------------------------
-list_tahun_raw = sorted(df['Tahun'].dropna().unique()) if not df.empty else []
+list_tahun_raw = sorted(df['Tahun'].unique())
 tahun_dict = {
     th: (f"{th}*" if (th == tahun_akhir and is_tahun_akhir_parsial) else str(th))
     for th in list_tahun_raw
 }
-options_tahun = list(tahun_dict.values()) if tahun_dict else [str(tahun_akhir)]
+options_tahun = list(tahun_dict.values())
 default_tahun_acuan = (
     str(tahun_akhir - 1)
     if (is_tahun_akhir_parsial and (tahun_akhir - 1) in list_tahun_raw)
-    else (options_tahun[-1] if options_tahun else str(tahun_akhir))
+    else str(tahun_akhir)
 )
 
 HALAMAN = ["Dashboard utama", "Peringkat dan peta", "Peramalan ARIMA"]
@@ -905,10 +847,10 @@ with st.sidebar:
     )
     st.caption("Tahun yang dianalisis berlaku untuk Dashboard utama dan Peringkat dan peta.")
 
-    _df_side = df[df['Tahun'].isin(tahun_multi)] if (tahun_multi and not df.empty) else df.iloc[0:0]
-    _s_nilai = _df_side['Nilai_USD'].sum() / 1e9 if not _df_side.empty else 0.0
-    _s_berat = _df_side['Berat_Ton'].sum() / 1e3 if not _df_side.empty else 0.0
-    _s_negara = _df_side['Negara'].nunique() if not _df_side.empty else 0
+    _df_side = df[df['Tahun'].isin(tahun_multi)] if tahun_multi else df.iloc[0:0]
+    _s_nilai = _df_side['Nilai_USD'].sum() / 1e9
+    _s_berat = _df_side['Berat_Ton'].sum() / 1e3
+    _s_negara = _df_side['Negara'].nunique()
     st.markdown("<div class='side-head'>Ringkasan tahun terpilih</div>", unsafe_allow_html=True)
     st.markdown(f"""
     <div class="side-stat">
@@ -1161,10 +1103,10 @@ def tampilkan_panel_admin():
         st.markdown("""
         <div class="admin-note">
             <b>Aturan file.</b> Unggah file Excel periode baru saja (tidak perlu mengulang data lama).<br>
-- <b>Unduhan BPS (wide):</b> nama file harus diawali <b>exim_</b> (contoh <code>exim_2026_usd.xlsx</code>) dan
+            • <b>Unduhan BPS (wide):</b> nama file harus diawali <b>exim_</b> (contoh <code>exim_2026_usd.xlsx</code>) dan
             harus berpasangan, 1 file nilai USD + 1 file berat KG.<br>
-- <b>File vertikal:</b> kolom wajib <code>Kode_HS, Tahun, Negara, Pelabuhan, Bulan, Nilai_USD, Berat_KG</code>.<br>
-- Sistem hanya menambahkan periode (Tahun + Bulan) yang <b>belum ada</b>. Periode yang sudah ada tidak diubah.
+            • <b>File vertikal:</b> kolom wajib <code>Kode_HS, Tahun, Negara, Pelabuhan, Bulan, Nilai_USD, Berat_KG</code>.<br>
+            • Sistem hanya menambahkan periode (Tahun + Bulan) yang <b>belum ada</b>. Periode yang sudah ada tidak diubah.
         </div>
         """, unsafe_allow_html=True)
 
@@ -1288,7 +1230,7 @@ def html_target(periode_txt, target_txt, capaian):
     #   baris 1 = nilai target, baris 2 = persentase tercapai + periode acuannya.
     # Capaian boleh di bawah 100% bahkan minus (misal YoY negatif), tidak dipaksa tercapai.
     if target_txt is None:
-        return "Target belum diatur<br> "   #   menjaga tinggi kartu tetap sama
+        return "Target belum diatur<br>&nbsp;"   # &nbsp; menjaga tinggi kartu tetap sama
     cap = f"Tercapai {capaian:.1f}%" if capaian is not None else "Tercapai N/A"
     return f"Target: {target_txt}<br><span class='kpi-subtext-highlight'>{cap} · {periode_txt}</span>"
 
@@ -1318,19 +1260,18 @@ if halaman == HALAMAN[0]:
                 label_visibility="collapsed"
             )
 
-    _raw_th = selected_label.replace("*", "") if selected_label else str(default_tahun_acuan).replace("*", "")
-    tahun_acuan = int(_raw_th) if _raw_th.isdigit() else int(tahun_akhir)
+    tahun_acuan = int(selected_label.replace("*", "")) if selected_label else int(default_tahun_acuan)
 
-    df_acuan = df[df['Tahun'] == tahun_acuan] if not df.empty else df
-    nilai_acuan = df_acuan['Nilai_USD'].sum() if not df_acuan.empty else 0.0
-    berat_acuan_kg = df_acuan['Berat_KG'].sum() if not df_acuan.empty else 0.0
-    berat_acuan_ton = df_acuan['Berat_Ton'].sum() if not df_acuan.empty else 0.0
+    df_acuan = df[df['Tahun'] == tahun_acuan]
+    nilai_acuan = df_acuan['Nilai_USD'].sum()
+    berat_acuan_kg = df_acuan['Berat_KG'].sum()
+    berat_acuan_ton = df_acuan['Berat_Ton'].sum()
 
     # Rumus Harga Rata-Rata per KG (Unit Price) = total nilai USD / total berat KG
     unit_price = nilai_acuan / berat_acuan_kg if berat_acuan_kg > 0 else 0
 
     # Rumus Pertumbuhan Year-on-Year (YoY) Apple-to-Apple: tahun parsial dibandingkan dengan bulan yang sama di tahun sebelumnya
-    if not df.empty and tahun_acuan > tahun_awal:
+    if tahun_acuan > tahun_awal:
         df_prev = df[df['Tahun'] == (tahun_acuan - 1)]
         bulan_acuan = df_acuan['Bulan'].unique()
         if len(bulan_acuan) < 12:
@@ -1340,7 +1281,6 @@ if halaman == HALAMAN[0]:
         yoy_str = f"{yoy_growth:+.1f}%"
         yoy_sub = f"vs. {tahun_acuan - 1}" + (f" (Jan–{bulan_akhir[:3]})" if len(bulan_acuan) < 12 else "")
     else:
-        yoy_growth = 0.0
         yoy_str = "N/A"
         yoy_sub = "vs. N/A"
 
@@ -1351,7 +1291,7 @@ if halaman == HALAMAN[0]:
     target_row = TARGET_KPI.get(tahun_acuan, {})
 
     # Deteksi tahun parsial: jika data belum 12 bulan, target nilai & berat diprorata (bulan berjalan / 12)
-    n_bulan_acuan = df_acuan['Bulan'].nunique() if not df_acuan.empty else 0
+    n_bulan_acuan = df_acuan['Bulan'].nunique()
     parsial_acuan = 0 < n_bulan_acuan < 12
     faktor_periode = n_bulan_acuan / 12 if parsial_acuan else 1
 
@@ -1365,7 +1305,7 @@ if halaman == HALAMAN[0]:
     t_yoy = _angka(target_row.get("yoy_persen"))
 
     # Realisasi YoY (None pada tahun pertama karena tidak ada tahun pembanding)
-    yoy_real = yoy_growth if (not df.empty and tahun_acuan > tahun_awal) else None
+    yoy_real = yoy_growth if tahun_acuan > tahun_awal else None
 
     # Rumus Capaian = Realisasi / Target x 100% (dua baris teks siap tampil di tiap kartu)
     sub_nilai = html_target(
@@ -1377,7 +1317,7 @@ if halaman == HALAMAN[0]:
     sub_harga = html_target(
         str(tahun_acuan), f"USD {t_harga:.2f} /kg" if t_harga else None,
         unit_price / t_harga * 100 if t_harga else None)                   # harga rata-rata per kg
-    if df.empty or tahun_acuan <= tahun_awal:
+    if tahun_acuan <= tahun_awal:
         sub_yoy = html_target(str(tahun_acuan), "N/A", None)               # tahun pertama: tidak ada pembanding
     else:
         sub_yoy = html_target(
@@ -1452,9 +1392,7 @@ if halaman == HALAMAN[0]:
             )
             metrik_opt = st.session_state["metrik_global"]
 
-    if df.empty:
-        st.info("Data ekspor belum tersedia di database maupun file Data_Ekspor_HS15.xlsx.")
-    elif tahun_multi:
+    if tahun_multi:
         df_tren = df[df['Tahun'].isin(tahun_multi)].copy()
     
         is_nilai = metrik_opt == "Nilai (M USD)"
@@ -1743,9 +1681,7 @@ elif halaman == HALAMAN[1]:
     unit_rank = "M USD" if is_rank_nilai else "Rb Ton"
     jenis_rank = "Nilai" if is_rank_nilai else "Berat"
 
-    if df.empty:
-        st.info("Data ekspor belum tersedia di database maupun file Data_Ekspor_HS15.xlsx.")
-    elif tahun_multi:
+    if tahun_multi:
         df_rank = df[df['Tahun'].isin(tahun_multi)]
 
         _th = sorted(int(t) for t in tahun_multi)
@@ -1785,7 +1721,7 @@ elif halaman == HALAMAN[1]:
         st.markdown(f"<div class='center-title-with-lines'>DISTRIBUSI {jenis_rank.upper()} EKSPOR PER NEGARA TUJUAN</div>", unsafe_allow_html=True)
     
         total_ekspor_keseluruhan = df_rank[kol_rank].sum()
-        top_neg['Kontribusi_Pct'] = (top_neg[kol_rank] / total_ekspor_keseluruhan) * 100 if total_ekspor_keseluruhan > 0 else 0.0
+        top_neg['Kontribusi_Pct'] = (top_neg[kol_rank] / total_ekspor_keseluruhan) * 100
         top_neg['Nilai_Scaled'] = top_neg[kol_rank] / div_rank
 
         fig_bar = px.bar(
@@ -1963,9 +1899,6 @@ else:
     # Pipeline ARIMA di-cache per kombinasi (metrik, model, horizon); steps_ahead = horizon proyeksi
     @st.cache_data(ttl=3600)
     def run_arima_pipeline(df_source, target_col, order, steps_ahead):
-        if df_source is None or df_source.empty:
-            raise ValueError("Data ekspor kosong.")
-
         bulan_map_arima = {
             'Januari': 1, 'Februari': 2, 'Maret': 3, 'April': 4,
             'Mei': 5, 'Juni': 6, 'Juli': 7, 'Agustus': 8,
@@ -1990,9 +1923,7 @@ else:
         train_series = ts_df['Target_Val'].iloc[:split_idx]
         test_series = ts_df['Target_Val'].iloc[split_idx:]
 
-        eval_fit = fit_arima_aman(train_series, order=order)
-        if eval_fit is None:
-            raise ValueError("Model ARIMA gagal di-fit pada data latih.")
+        eval_fit = ARIMA(train_series, order=order).fit()
         aic_eval = eval_fit.aic
 
         df_backtest = pd.DataFrame({
@@ -2009,9 +1940,7 @@ else:
         rmse_val = np.sqrt(np.mean((test_series.values - test_pred) ** 2))
         mape_val = np.mean(df_backtest['APE_Pct'])
 
-        full_fit = fit_arima_aman(ts_df['Target_Val'], order=order)
-        if full_fit is None:
-            raise ValueError("Model ARIMA gagal di-fit pada seluruh data.")
+        full_fit = ARIMA(ts_df['Target_Val'], order=order).fit()
         fc_res = full_fit.get_forecast(steps=steps_ahead)
         fc_mean = np.asarray(fc_res.predicted_mean)
         fc_ci = np.asarray(fc_res.conf_int())
