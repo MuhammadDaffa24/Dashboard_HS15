@@ -8,6 +8,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from statsmodels.tsa.stattools import adfuller
 from statsmodels.tsa.arima.model import ARIMA
+from numpy.linalg import LinAlgError
 import hashlib
 import hmac
 import time
@@ -705,14 +706,42 @@ def _pilih_rasio_dan_prediksi(all_vals, order):
             terbaik = (mape, r, sp, p)
     return terbaik[1], terbaik[2], terbaik[3]
 
+def fit_arima_aman(series_vals, order=(1, 1, 1)):
+    vals = np.asarray(series_vals, dtype=float)
+    vals = vals[np.isfinite(vals)]
+
+    min_len = max(sum(order) + 3, 6)
+    if len(vals) < min_len or np.allclose(vals, vals[0]):
+        return None
+
+    try:
+        return ARIMA(vals, order=order).fit()
+    except LinAlgError:
+        try:
+            return ARIMA(
+                vals,
+                order=order,
+                enforce_stationarity=False,
+                enforce_invertibility=False,
+            ).fit(method_kwargs={"maxiter": 200})
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 @st.cache_data(ttl=3600)
 def cetak_ringkasan_4_evaluasi_arima(df_source):
+
+    eval_fit = fit_arima_aman(train_vals, order=order)
+    if eval_fit is None:
+        return "Data kurang atau model ARIMA tidak dapat dihitung untuk evaluasi ini."
+
     bulan_map_arima = {
         'Januari': 1, 'Februari': 2, 'Maret': 3, 'April': 4,
         'Mei': 5, 'Juni': 6, 'Juli': 7, 'Agustus': 8,
         'September': 9, 'Oktober': 10, 'November': 11, 'Desember': 12
     }
+  
     konfigurasi_4_model = [
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,1)", (3, 1, 1)),
         ("Nilai_USD", "Nilai (M USD)", 1e6, "Jt USD", 1e9, "M USD", "ARIMA(3,1,0)", (3, 1, 0)),
