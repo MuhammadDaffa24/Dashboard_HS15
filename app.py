@@ -18,6 +18,7 @@ import base64
 import re
 import io
 import shutil
+from urllib.parse import quote_plus
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
@@ -315,6 +316,24 @@ AUTH_DB_URL_DEFAULT = "postgresql://postgres:muhdaffa24@localhost:5432/db_ekspor
 HASH_PALSU = "pbkdf2_sha256$" + str(PBKDF2_ITERASI) + "$" + "00" * 16 + "$" + "00" * 32
 
 
+def _get_db_url(fallback_url):
+    try:
+        if "postgres" in st.secrets:
+            pg = st.secrets["postgres"]
+            user = quote_plus(str(pg["user"]))
+            password = quote_plus(str(pg["password"]))
+            host = str(pg["host"])
+            port = int(pg.get("port", 5432))
+            dbname = str(pg["dbname"])
+            sslmode = str(pg.get("sslmode", "prefer"))
+            return f"postgresql://{user}:{password}@{host}:{port}/{dbname}?sslmode={sslmode}"
+        if "DB_URL" in st.secrets:
+            return str(st.secrets["DB_URL"])
+    except Exception:
+        pass
+    return os.getenv("DATABASE_URL", fallback_url)
+
+
 def hash_password(password):
     salt = os.urandom(16)
     hasil = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERASI)
@@ -339,10 +358,7 @@ def verify_password(password, stored_hash):
 
 @st.cache_resource
 def get_auth_engine():
-    try:
-        db_url = st.secrets.get("DB_URL", AUTH_DB_URL_DEFAULT)
-    except Exception:
-        db_url = AUTH_DB_URL_DEFAULT
+    db_url = _get_db_url(AUTH_DB_URL_DEFAULT)
     return create_engine(db_url, pool_pre_ping=True)
 
 
@@ -659,8 +675,8 @@ def show_login():
 @st.cache_data(ttl=3600)
 def load_dw_data():
     try:
-        DB_URL = st.secrets.get("DB_URL", "postgresql://postgres:muhdaffa24@localhost:5432/db_ekspor_hs15")
-        engine = create_engine(DB_URL)
+        db_url = _get_db_url("postgresql://postgres:muhdaffa24@localhost:5432/db_ekspor_hs15")
+        engine = create_engine(db_url, pool_pre_ping=True)
         query = """
         SELECT 
             w."Tahun", w."Bulan",
@@ -681,14 +697,10 @@ def load_dw_data():
     return df_loaded
 
 
-# Persentase latih/uji FLEKSIBEL: program mencoba beberapa rasio dan memakai yang
-# memberi error uji (MAPE) terkecil. Uji minimal 10% data (+/- 6 bulan) agar tidak terlalu pendek.
 RASIO_KANDIDAT = [0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]
 
 
 def _pilih_rasio_dan_prediksi(all_vals, order):
-    # Prediksi rolling 1 langkah di bulan t hanya memakai data sebelum t (tidak bergantung rasio),
-    # jadi dihitung sekali lalu dipakai ulang untuk semua kandidat rasio.
     all_vals = np.asarray(all_vals, dtype=float)
     n = len(all_vals)
     mulai = int(np.floor(min(RASIO_KANDIDAT) * n))
@@ -1210,9 +1222,8 @@ def _simpan_tahun_acuan():
 # ---------------------------------------------------------
 # TARGET KPI PER TAHUN (DITULIS LANGSUNG DI KODE, TANPA ADMIN)
 # ---------------------------------------------------------
-# Untuk mengubah target, cukup edit angka pada dictionary di bawah ini lalu simpan file.
 TARGET_KPI = {
-    2022: {"nilai_jt_usd": 34000, "berat_ton": 31000000, "harga_usd_kg": 1.15, "yoy_persen": None},  # tahun pertama: YoY tidak ada pembanding
+    2022: {"nilai_jt_usd": 34000, "berat_ton": 31000000, "harga_usd_kg": 1.15, "yoy_persen": None},
     2023: {"nilai_jt_usd": 37000, "berat_ton": 32500000, "harga_usd_kg": 1.15, "yoy_persen": 5.0},
     2024: {"nilai_jt_usd": 30000, "berat_ton": 34500000, "harga_usd_kg": 0.90, "yoy_persen": 5.0},
     2025: {"nilai_jt_usd": 28000, "berat_ton": 30000000, "harga_usd_kg": 0.95, "yoy_persen": 10.0},
@@ -1221,16 +1232,12 @@ TARGET_KPI = {
 
 
 def _angka(v, faktor=1.0):
-    # Mengubah nilai target menjadi float (dikali faktor prorata); None/NaN dianggap "belum diatur"
     return None if v is None or pd.isna(v) else float(v) * faktor
 
 
 def html_target(periode_txt, target_txt, capaian):
-    # Menyusun dua baris keterangan di bawah angka KPI:
-    #   baris 1 = nilai target, baris 2 = persentase tercapai + periode acuannya.
-    # Capaian boleh di bawah 100% bahkan minus (misal YoY negatif), tidak dipaksa tercapai.
     if target_txt is None:
-        return "Target belum diatur<br>&nbsp;"   # &nbsp; menjaga tinggi kartu tetap sama
+        return "Target belum diatur<br> "
     cap = f"Tercapai {capaian:.1f}%" if capaian is not None else "Tercapai N/A"
     return f"Target: {target_txt}<br><span class='kpi-subtext-highlight'>{cap} · {periode_txt}</span>"
 
@@ -1267,10 +1274,8 @@ if halaman == HALAMAN[0]:
     berat_acuan_kg = df_acuan['Berat_KG'].sum()
     berat_acuan_ton = df_acuan['Berat_Ton'].sum()
 
-    # Rumus Harga Rata-Rata per KG (Unit Price) = total nilai USD / total berat KG
     unit_price = nilai_acuan / berat_acuan_kg if berat_acuan_kg > 0 else 0
 
-    # Rumus Pertumbuhan Year-on-Year (YoY) Apple-to-Apple: tahun parsial dibandingkan dengan bulan yang sama di tahun sebelumnya
     if tahun_acuan > tahun_awal:
         df_prev = df[df['Tahun'] == (tahun_acuan - 1)]
         bulan_acuan = df_acuan['Bulan'].unique()
@@ -1284,50 +1289,39 @@ if halaman == HALAMAN[0]:
         yoy_str = "N/A"
         yoy_sub = "vs. N/A"
 
-    # ---------------------------------------------------------
-    # TARGET KPI TAHUN ACUAN (membandingkan realisasi vs TARGET_KPI)
-    # ---------------------------------------------------------
-    # Ambil baris target untuk tahun acuan yang dipilih (kosong jika belum diatur)
     target_row = TARGET_KPI.get(tahun_acuan, {})
 
-    # Deteksi tahun parsial: jika data belum 12 bulan, target nilai & berat diprorata (bulan berjalan / 12)
     n_bulan_acuan = df_acuan['Bulan'].nunique()
     parsial_acuan = 0 < n_bulan_acuan < 12
     faktor_periode = n_bulan_acuan / 12 if parsial_acuan else 1
 
-    # Keterangan periode yang tampil di kartu, contoh "Jan–Jun 2026" atau "2025"
     periode_txt = f"Jan–{bulan_akhir[:3]} {tahun_acuan}" if parsial_acuan else str(tahun_acuan)
 
-    # Target yang dipakai: nilai & berat diprorata, harga & YoY tidak diprorata (bersifat rasio)
     t_nilai = _angka(target_row.get("nilai_jt_usd"), faktor_periode)
     t_berat = _angka(target_row.get("berat_ton"), faktor_periode)
     t_harga = _angka(target_row.get("harga_usd_kg"))
     t_yoy = _angka(target_row.get("yoy_persen"))
 
-    # Realisasi YoY (None pada tahun pertama karena tidak ada tahun pembanding)
     yoy_real = yoy_growth if tahun_acuan > tahun_awal else None
 
-    # Rumus Capaian = Realisasi / Target x 100% (dua baris teks siap tampil di tiap kartu)
     sub_nilai = html_target(
         periode_txt, f"USD {t_nilai/1000:,.2f} M" if t_nilai else None,
-        (nilai_acuan / 1e6) / t_nilai * 100 if t_nilai else None)          # nilai: Jt USD -> M USD
+        (nilai_acuan / 1e6) / t_nilai * 100 if t_nilai else None)
     sub_berat = html_target(
         periode_txt, f"{t_berat/1000:,.2f} Rb Ton" if t_berat else None,
-        berat_acuan_ton / t_berat * 100 if t_berat else None)              # berat: Ton -> Rb Ton
+        berat_acuan_ton / t_berat * 100 if t_berat else None)
     sub_harga = html_target(
         str(tahun_acuan), f"USD {t_harga:.2f} /kg" if t_harga else None,
-        unit_price / t_harga * 100 if t_harga else None)                   # harga rata-rata per kg
+        unit_price / t_harga * 100 if t_harga else None)
     if tahun_acuan <= tahun_awal:
-        sub_yoy = html_target(str(tahun_acuan), "N/A", None)               # tahun pertama: tidak ada pembanding
+        sub_yoy = html_target(str(tahun_acuan), "N/A", None)
     else:
         sub_yoy = html_target(
             str(tahun_acuan), f"{t_yoy:+.1f}%" if t_yoy is not None else None,
-            yoy_real / t_yoy * 100 if (t_yoy and yoy_real is not None) else None)   # YoY: bisa minus
+            yoy_real / t_yoy * 100 if (t_yoy and yoy_real is not None) else None)
 
-    # Empat kartu KPI: nilai, berat, harga rata-rata, YoY (baris bawah kartu = target & capaian)
     k1, k2, k3, k4 = st.columns(4)
 
-    # Kartu 1: Total Nilai Ekspor
     with k1:
         st.markdown(f"""
         <div class="kpi-card card-1">
@@ -1337,7 +1331,6 @@ if halaman == HALAMAN[0]:
         </div>
         """, unsafe_allow_html=True)
 
-    # Kartu 2: Total Berat Ekspor
     with k2:
         st.markdown(f"""
         <div class="kpi-card card-2">
@@ -1347,7 +1340,6 @@ if halaman == HALAMAN[0]:
         </div>
         """, unsafe_allow_html=True)
 
-    # Kartu 3: Harga Rata-Rata (rasio nilai ekspor per KG)
     with k3:
         st.markdown(f"""
         <div class="kpi-card card-3">
@@ -1357,7 +1349,6 @@ if halaman == HALAMAN[0]:
         </div>
         """, unsafe_allow_html=True)
 
-    # Kartu 4: Pertumbuhan YoY (apple-to-apple terhadap tahun sebelumnya)
     with k4:
         st.markdown(f"""
         <div class="kpi-card card-4">
@@ -1843,7 +1834,6 @@ elif halaman == HALAMAN_ADMIN:
 else:
     st.markdown("<p class='sub-title' style='padding-top:6px;'>PERAMALAN EKSPOR (MODEL ARIMA)</p>", unsafe_allow_html=True)
 
-    # Baris kontrol: Metrik | Model ARIMA | Horizon proyeksi
     c_met_fc, c_ord_lbl, c_ord_sel, c_hor_lbl, c_hor_sel = st.columns([2.3, 0.6, 2.5, 0.75, 1.5])
     with c_met_fc:
         arima_metrik = st.segmented_control(
@@ -1864,8 +1854,6 @@ else:
     with c_hor_lbl:
         st.markdown("<div style='text-align:right; color:#475569; font-size:12px; font-weight:500; padding-top:6px;'>Horizon:</div>", unsafe_allow_html=True)
     with c_hor_sel:
-        # Horizon = berapa bulan ke depan yang diproyeksikan. HANYA mengubah panjang proyeksi,
-        # tidak memengaruhi data uji (rasio dipilih otomatis) sehingga MAE, RMSE, dan MAPE tidak berubah.
         horizon_bln = st.segmented_control(
             "Horizon Prediksi",
             options=[3, 6, 12],
@@ -1878,7 +1866,6 @@ else:
     if not arima_opt:
         arima_opt = "ARIMA(3,1,1)"
 
-    # Jika tombol horizon dikosongkan pengguna, kembali ke default 6 bulan
     if not horizon_bln:
         horizon_bln = 6
     horizon_bln = int(horizon_bln)
@@ -1890,13 +1877,11 @@ else:
     selected_order = order_map[arima_opt]
     model_label = arima_opt
 
-    # Catatan: horizon hanya menentukan panjang proyeksi; evaluasi model memakai rasio latih/uji yang dipilih otomatis
     st.markdown(
         "<div style='font-size:11px; color:#66756F; margin:-4px 0 6px 0;'>Horizon hanya mengubah panjang proyeksi ke depan. Persentase latih/uji dipilih otomatis (yang error ujinya terkecil) dan ditampilkan pada kartu di bawah.</div>",
         unsafe_allow_html=True
     )
 
-    # Pipeline ARIMA di-cache per kombinasi (metrik, model, horizon); steps_ahead = horizon proyeksi
     @st.cache_data(ttl=3600)
     def run_arima_pipeline(df_source, target_col, order, steps_ahead):
         bulan_map_arima = {
@@ -2226,3 +2211,6 @@ else:
         st.error(f"Kombinasi parameter {model_label} tidak konvergen pada data ini ({e}). Silakan coba kombinasi (p, d, q) lainnya.")
 
 st.caption("Sumber: Data Warehouse Ekspor BPS Provinsi DKI Jakarta | Komoditas HS 15 – Lemak & Minyak Nabati/Hewani")
+```[cite: 5, 8, 10, 11, 13]
+
+Setelah di-push ke GitHub dan aplikasi di-**Reboot** di Streamlit Community Cloud, apakah halaman login serta data di `db85247` sudah bisa diakses?
