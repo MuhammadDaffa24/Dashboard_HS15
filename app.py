@@ -2211,6 +2211,4 @@ else:
         st.error(f"Kombinasi parameter {model_label} tidak konvergen pada data ini ({e}). Silakan coba kombinasi (p, d, q) lainnya.")
 
 st.caption("Sumber: Data Warehouse Ekspor BPS Provinsi DKI Jakarta | Komoditas HS 15 – Lemak & Minyak Nabati/Hewani")
-```[cite: 5, 8, 10, 11, 13]
 
-Setelah di-push ke GitHub dan aplikasi di-**Reboot** di Streamlit Community Cloud, apakah halaman login serta data di `db85247` sudah bisa diakses?
