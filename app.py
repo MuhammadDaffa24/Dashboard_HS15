@@ -1877,11 +1877,6 @@ else:
     selected_order = order_map[arima_opt]
     model_label = arima_opt
 
-    st.markdown(
-        "<div style='font-size:11px; color:#66756F; margin:-4px 0 6px 0;'>Horizon hanya mengubah panjang proyeksi ke depan.</div>",
-        unsafe_allow_html=True
-    )
-
     @st.cache_data(ttl=3600)
     def run_arima_pipeline(df_source, target_col, order, steps_ahead):
         bulan_map_arima = {
