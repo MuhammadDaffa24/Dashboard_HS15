@@ -1878,7 +1878,7 @@ else:
     model_label = arima_opt
 
     st.markdown(
-        "<div style='font-size:11px; color:#66756F; margin:-4px 0 6px 0;'>Horizon hanya mengubah panjang proyeksi ke depan. Persentase latih/uji dipilih otomatis (yang error ujinya terkecil) dan ditampilkan pada kartu di bawah.</div>",
+        "<div style='font-size:11px; color:#66756F; margin:-4px 0 6px 0;'>Horizon hanya mengubah panjang proyeksi ke depan.</div>",
         unsafe_allow_html=True
     )
 
